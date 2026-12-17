@@ -88,6 +88,7 @@
   <label>Height</label><input type="range" id="boxH" min="1.2" max="5" step="0.05" value="2.6">
   <label>Depth</label><input type="range" id="boxD" min="0.8" max="4" step="0.05" value="1.6">
   <label class="chk"><input type="checkbox" id="spin" checked> Turntable spin</label>
+  <label class="chk"><input type="checkbox" id="toon" checked> Toon shading + outline</label>
   <div class="row"><button id="snapBtn">📷 Snapshot</button><button id="camBtn">Reset camera</button></div>
 </aside>
 <button id="panelToggle">🎛 Controls</button>
@@ -213,6 +214,7 @@ const meshProg = program(`
   uniform mat4 uProj, uView, uModel; uniform mat4 uJoints[${MAXJ}]; uniform int uSkinned;
   uniform vec3 uClothOff, uHairOff, uSleeveOff;
   uniform vec3 uSway; uniform int uSwayMode; uniform float uTime;
+  uniform float uOutline; uniform vec3 uCamV; // inverted-hull outline width (0 = off)
   varying vec3 vNor; varying vec3 vCol; varying vec2 vUv; varying vec3 vWorld; varying vec3 vFlex;
   void main() {
     vec3 p = aPos; vec3 n = aNor;
@@ -222,6 +224,7 @@ const meshProg = program(`
       p = (sm * vec4(p, 1.0)).xyz; n = normalize(mat3(sm) * n);
       // secondary motion: cloth, hair and sleeves lag the skeleton (springs)
       p += uClothOff * aFlex.x + uHairOff * aFlex.y + uSleeveOff * aFlex.z;
+      if (uOutline > 0.0) p += n * uOutline * distance(uCamV, p);
       vWorld = p;
       gl_Position = uProj * uView * vec4(p, 1.0);
     } else {
@@ -230,8 +233,9 @@ const meshProg = program(`
       // top pinned, hem swings; 2 = flat sheet, a ripple runs along it)
       if (uSwayMode == 1) wp.xyz += uSway * aHang;
       else if (uSwayMode == 2) wp.y += sin(aHang * 9.0 - uTime * 2.3) * 0.02 * sin(3.14159 * aHang);
-      vWorld = wp.xyz;
       n = normalize(mat3(uModel) * n);
+      if (uOutline > 0.0) wp.xyz += n * uOutline * distance(uCamV, wp.xyz);
+      vWorld = wp.xyz;
       gl_Position = uProj * uView * wp;
     }
     vNor = n; vCol = aCol; vUv = aUv; vFlex = aFlex;
@@ -240,18 +244,36 @@ const meshProg = program(`
   varying vec3 vNor; varying vec3 vCol; varying vec2 vUv; varying vec3 vWorld; varying vec3 vFlex;
   uniform sampler2D uTex; uniform int uTexOn; uniform vec4 uBase; uniform vec3 uCam;
   uniform float uCutoff; uniform int uFlexViz;
+  uniform int uToon; uniform int uOutlinePass; uniform vec3 uOutlineCol;
+  // Lighting is done in linear space: mesh textures are uploaded as sRGB
+  // (decoded on sample) and the result is encoded back to sRGB on output.
+  vec3 toSRGB(vec3 c) { return pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)); }
   void main() {
     if (uFlexViz == 1) { gl_FragColor = vec4(vFlex.x, vFlex.y, vFlex.z, 1.0); return; }
     vec3 base = uBase.rgb * vCol;
     if (uTexOn == 1) { vec4 t = texture2D(uTex, vUv);
       if (t.a < uCutoff) discard; base *= t.rgb; }
+    if (uOutlinePass == 1) { gl_FragColor = vec4(toSRGB(base * uOutlineCol), 1.0); return; }
     vec3 n = normalize(vNor);
+    if (!gl_FrontFacing) n = -n; // double-sided cloth: light the side we see
     vec3 sun = normalize(vec3(0.45, 0.8, 0.55));
-    float dif = max(dot(n, sun), 0.0);
     vec3 v = normalize(uCam - vWorld);
-    float spec = pow(max(dot(reflect(-sun, n), v), 0.0), 24.0) * 0.18;
-    vec3 col = base * (0.34 + 0.75 * dif) + spec;
-    gl_FragColor = vec4(col, uBase.a);
+    float ndl = dot(n, sun);
+    vec3 col;
+    if (uToon == 1) {
+      // cel shading: a lit tone and a cool shadow tone with a soft terminator,
+      // plus a thin warm rim so the silhouette separates from the backdrop
+      float lit = smoothstep(-0.05, 0.12, ndl);
+      vec3 shade = mix(vec3(0.42, 0.40, 0.52), vec3(1.0), lit);
+      float rim = smoothstep(0.62, 0.80, 1.0 - max(dot(n, v), 0.0)) * (0.35 + 0.65 * lit);
+      col = base * (shade * 0.95 + 0.08) + vec3(1.0, 0.86, 0.66) * rim * 0.22;
+    } else {
+      float dif = max(ndl, 0.0);
+      float spec = pow(max(dot(reflect(-sun, n), v), 0.0), 24.0) * 0.18;
+      vec3 back = normalize(vec3(-0.5, 0.3, -0.8)); // cool fill from behind
+      col = base * (0.22 + 0.85 * dif + 0.18 * max(dot(n, back), 0.0)) + spec;
+    }
+    gl_FragColor = vec4(toSRGB(col), uBase.a);
   }`, { aPos: 0, aNor: 1, aCol: 2, aUv: 3, aJoints: 4, aWeights: 5, aFlex: 6, aHang: 7 });
 const wallProg = program(`
   attribute vec3 aPos; attribute vec2 aUv;
@@ -267,8 +289,18 @@ const wallProg = program(`
     float vig = 1.0 - 0.22 * pow(distance(vUv, vec2(0.5, 0.45)), 1.6);
     gl_FragColor = vec4(c.rgb * uBright * vig, 1.0);
   }`, { aPos: 0, aUv: 1 });
+// soft contact shadow: a blurred ellipse on the floor under the model
+const shadowProg = program(`
+  attribute vec3 aPos; attribute vec2 aUv;
+  uniform mat4 uProj, uView, uModel; varying vec2 vUv;
+  void main() { vUv = aUv; gl_Position = uProj * uView * uModel * vec4(aPos, 1.0); }`, `
+  precision mediump float; varying vec2 vUv; uniform float uAlpha;
+  void main() { float r = length(vUv - 0.5) * 2.0;
+    gl_FragColor = vec4(0.0, 0.0, 0.0, uAlpha * (1.0 - smoothstep(0.15, 1.0, r))); }`, { aPos: 0, aUv: 1 });
+const SU = {};
+['uProj','uView','uModel','uAlpha'].forEach(n => SU[n] = gl.getUniformLocation(shadowProg, n));
 const MU = {}; // mesh uniforms
-['uProj','uView','uModel','uJoints','uSkinned','uTex','uTexOn','uBase','uCam','uCutoff','uClothOff','uHairOff','uSleeveOff','uFlexViz','uSway','uSwayMode','uTime']
+['uProj','uView','uModel','uJoints','uSkinned','uTex','uTexOn','uBase','uCam','uCutoff','uClothOff','uHairOff','uSleeveOff','uFlexViz','uSway','uSwayMode','uTime','uOutline','uCamV','uToon','uOutlinePass','uOutlineCol']
   .forEach(n => MU[n] = gl.getUniformLocation(meshProg, n));
 const WU = {};
 ['uProj','uView','uModel','uTex','uTexOn','uColor','uBright']
@@ -276,12 +308,12 @@ const WU = {};
 const whiteTex = gl.createTexture();
 gl.bindTexture(gl.TEXTURE_2D, whiteTex);
 gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255,255,255,255]));
-function loadTex(url) {
+function loadTex(url, srgb) {
   const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([40,32,24,255]));
   const img = new Image(); img.crossOrigin = 'anonymous';
   img.onload = () => { gl.bindTexture(gl.TEXTURE_2D, t);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.texImage2D(gl.TEXTURE_2D, 0, srgb ? gl.SRGB8_ALPHA8 : gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
@@ -449,7 +481,7 @@ async function buildModel(buf, name) {
     const img = gltf.images[t.source];
     const bv = gltf.bufferViews[img.bufferView];
     const bytes = bin.subarray((bv.byteOffset || 0), (bv.byteOffset || 0) + bv.byteLength);
-    return loadTex(URL.createObjectURL(new Blob([bytes], { type: img.mimeType || 'image/png' })));
+    return loadTex(URL.createObjectURL(new Blob([bytes], { type: img.mimeType || 'image/png' })), true);
   });
   // bind-pose world matrices (also used by the bounds pass below)
   const staticWorld = new Map();
@@ -777,7 +809,8 @@ function drawBox(proj, view, bd, camPos) {
   gl.uniform3fv(MU.uCam, camPos || [0, 2, 6]);
   gl.uniform1i(MU.uSkinned, 0); gl.uniform1i(MU.uTexOn, 0);
   gl.uniform1i(MU.uSwayMode, 0);
-  gl.uniform4fv(MU.uBase, [0.16, 0.11, 0.07, 1]);
+  gl.uniform1i(MU.uToon, 0); gl.uniform1i(MU.uOutlinePass, 0); gl.uniform1f(MU.uOutline, 0);
+  gl.uniform4fv(MU.uBase, [0.022, 0.011, 0.005, 1]); // linear (sRGB ~#291c12)
   drawBeam([0, h, 0], [w + 0.12, 0.09, 0.09]); drawBeam([0, 0.02, 0], [w + 0.12, 0.09, 0.09]);
   drawBeam([-w/2, h/2, 0], [0.09, h, 0.09]); drawBeam([w/2, h/2, 0], [0.09, h, 0.09]);
   drawBeam([0, h, -d/2], [w + 0.12, 0.09, 0.09]);
@@ -813,6 +846,17 @@ function drawBeam(center, size) {
   gl.bindVertexArray(BEAM.vao); gl.drawElements(gl.TRIANGLES, BEAM.count, gl.UNSIGNED_SHORT, 0);
   gl.bindVertexArray(null);
 }
+function drawContactShadow(proj, view) {
+  gl.useProgram(shadowProg);
+  gl.uniformMatrix4fv(SU.uProj, false, proj); gl.uniformMatrix4fv(SU.uView, false, view);
+  gl.uniform1f(SU.uAlpha, 0.55);
+  gl.uniformMatrix4fv(SU.uModel, false, M4.mul(
+    M4.compose([0, 0.004, 0], Q.ident(), [Math.min(BOX.w * 0.55, 1.5), 1, Math.min(BOX.d * 0.6, 0.9)]),
+    rotX(-Math.PI / 2)));
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+  gl.bindVertexArray(QUAD); gl.drawElements(gl.TRIANGLES, 6, gl.UNSIGNED_SHORT, 0);
+  gl.bindVertexArray(null); gl.depthMask(true); gl.disable(gl.BLEND);
+}
 function drawModel(proj, view, camPos) {
   if (!MODEL) return;
   gl.useProgram(meshProg);
@@ -826,6 +870,25 @@ function drawModel(proj, view, camPos) {
   gl.uniform1f(MU.uTime, performance.now() / 1000);
   gl.uniform1i(MU.uFlexViz, qs.get('flexviz') ? 1 : 0);
   gl.activeTexture(gl.TEXTURE0); gl.uniform1i(MU.uTex, 0);
+  gl.uniform3fv(MU.uCamV, camPos);
+  gl.uniform3fv(MU.uOutlineCol, [0.05, 0.035, 0.04]);
+  const toon = $('toon').checked;
+  gl.uniform1i(MU.uToon, toon ? 1 : 0);
+  // pass 1: the model; pass 2 (toon): inverted hull, back faces of a
+  // slightly inflated copy, drawn dark, which reads as an ink outline
+  const passes = toon ? [false, true] : [false];
+  for (const outline of passes) {
+    gl.uniform1i(MU.uOutlinePass, outline ? 1 : 0);
+    gl.uniform1f(MU.uOutline, outline ? OUTLINE_W : 0);
+    if (outline) { gl.enable(gl.CULL_FACE); gl.cullFace(gl.FRONT); }
+    drawModelPass(outline);
+    gl.cullFace(gl.BACK);
+  }
+  gl.uniform1f(MU.uOutline, 0); gl.uniform1i(MU.uOutlinePass, 0);
+}
+const OUTLINE_W = 0.0010; // outline width, as a fraction of camera distance
+function drawModelPass(outline) {
+  const cull = dbl => { if (outline) return; if (dbl) gl.disable(gl.CULL_FACE); else gl.enable(gl.CULL_FACE); };
   for (const p of MODEL.prims) {
     const skinned = p.skin !== undefined && MODEL.gltf.skins && MODEL.gltf.skins[p.skin];
     if (skinned) {
@@ -848,7 +911,7 @@ function drawModel(proj, view, camPos) {
     gl.uniform1f(MU.uCutoff, p.cutoff || 0);
     gl.bindTexture(gl.TEXTURE_2D, p.tex || whiteTex);
     gl.uniform1i(MU.uTexOn, p.tex ? 1 : 0);
-    if (p.double) gl.disable(gl.CULL_FACE); else gl.enable(gl.CULL_FACE);
+    cull(p.double);
     gl.bindVertexArray(p.vao);
     if (p.indexed) gl.drawElements(gl.TRIANGLES, p.indexCount, p.indexType, 0);
     else gl.drawArrays(gl.TRIANGLES, 0, p.indexCount);
@@ -866,7 +929,7 @@ function drawModel(proj, view, camPos) {
         gl.uniform1f(MU.uCutoff, p.cutoff || 0);
         gl.bindTexture(gl.TEXTURE_2D, p.tex || whiteTex);
         gl.uniform1i(MU.uTexOn, p.tex ? 1 : 0);
-        if (p.double) gl.disable(gl.CULL_FACE); else gl.enable(gl.CULL_FACE);
+        cull(p.double);
         gl.bindVertexArray(p.vao);
         if (p.indexed) gl.drawElements(gl.TRIANGLES, p.indexCount, p.indexType, 0);
         else gl.drawArrays(gl.TRIANGLES, 0, p.indexCount);
@@ -982,7 +1045,7 @@ async function buildProp(buf) {
     const img = gltf.images[t.source];
     const bv = gltf.bufferViews[img.bufferView];
     const bytes = bin.subarray((bv.byteOffset || 0), (bv.byteOffset || 0) + bv.byteLength);
-    return loadTex(URL.createObjectURL(new Blob([bytes], { type: img.mimeType || 'image/png' })));
+    return loadTex(URL.createObjectURL(new Blob([bytes], { type: img.mimeType || 'image/png' })), true);
   });
   const prims = [];
   gltf.nodes.forEach((node, ni) => {
@@ -1051,6 +1114,7 @@ function frame(now) {
   const proj = M4.persp(fovY, aspect, 0.05, 100);
   const pos = camPos(), view = M4.lookAt(pos, [cam.tx, cam.ty, cam.tz], [0, 1, 0]);
   drawBox(proj, view, bdState, pos);
+  if (MODEL) drawContactShadow(proj, view);
   if (MODEL) {
     let animTRS = null;
     if (clipIdx >= 0 && MODEL.clips[clipIdx]) {
@@ -1068,6 +1132,8 @@ function frame(now) {
 /* ================= boot ================= */
 (async () => {
   document.title = 'Dbox';
+  if (qs.get('spin') === '0') $('spin').checked = false;
+  if (qs.get('toon') === '0') $('toon').checked = false;
   $('plaqueTitle').textContent = qs.get('title') || CONFIG.title;
   $('plaqueCredit').textContent = CONFIG.credit;
   const bdKind = qs.get('backdrop') || CONFIG.backdrop;

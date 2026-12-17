@@ -17,6 +17,10 @@ raw WebGL2, no libraries, no build step.
   it the backdrop
 - Orbit camera that stays in front of the box, gentle turntable sway,
   box width/height/depth sliders, PNG snapshot button
+- **Toon shading** (default) — cel-shaded lighting with a cool shadow tone,
+  a warm rim light and an inverted-hull ink outline; textures are decoded
+  from sRGB and lit in linear space. Toggle it in the panel or with `?toon=0`
+- Soft contact shadow under the model so it sits on the box floor
 - **Mobile friendly** — the control panel becomes a collapsible bottom sheet,
   one finger orbits, pinch zooms, and the framing adapts to portrait screens
 
@@ -39,7 +43,7 @@ index.html?model=models/sample.glb&clip=wave&t=1.0&backdrop=sunset
 
 URL parameters: `model`, `clip` (clip name), `t` (start time, seconds,
 paused), `backdrop` (`skullwall` | `sourceart` | `sunset` | `color`),
-`title` (plaque text).
+`title` (plaque text), `toon=0` (classic shading), `spin=0` (no turntable).
 
 ## The exhibit
 
