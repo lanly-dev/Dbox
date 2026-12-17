@@ -285,7 +285,7 @@ const wallProg = program(`
   uniform vec4 uColor; uniform float uBright;
   void main() {
     vec4 c = uColor;
-    if (uTexOn == 1) c = texture2D(uTex, vUv);
+    if (uTexOn == 1) c = texture2D(uTex, vec2(vUv.x, 1.0 - vUv.y)); // image rows run top-down
     float vig = 1.0 - 0.22 * pow(distance(vUv, vec2(0.5, 0.45)), 1.6);
     gl_FragColor = vec4(c.rgb * uBright * vig, 1.0);
   }`, { aPos: 0, aUv: 1 });
